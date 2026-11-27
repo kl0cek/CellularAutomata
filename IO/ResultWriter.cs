@@ -116,7 +116,7 @@ public static class ResultWriter
 
     private const string TimeHeader =
         "date;algorithm;sizeX;sizeY;sizeZ;cells;nucleons_or_states;grains_end;neighbourhood;bc;steps;" +
-        "alloc_ms;init_ms;growth_ms;simulation_ms;file_create_ms;file_write_ms;file_mb;total_ms";
+        "alloc_ms;init_ms;growth_ms;simulation_ms;file_create_ms;file_write_ms;file_mb;total_ms;threads;slabs";
 
     // Czas symulacji – każde uruchomienie dopisuje jedną linię.
     public static void AppendTime(string path, SimulationConfig c, int steps, int grainsEnd, SimulationLog log,
@@ -135,7 +135,8 @@ public static class ResultWriter
             c.Algorithm, c.SizeX, c.SizeY, c.SizeZ, (long)c.SizeX * c.SizeY * c.SizeZ, c.InitialGrains, grainsEnd,
             c.Neighbourhood, c.Boundary, steps,
             Format(log.AllocationMs), Format(log.InitMs), Format(log.GrowthMs), Format(simulationMs),
-            Format(file.CreateMs), Format(file.WriteMs), Format(file.Bytes / 1e6), Format(totalMs)));
+            Format(file.CreateMs), Format(file.WriteMs), Format(file.Bytes / 1e6), Format(totalMs),
+            c.IsParallel ? c.Threads : 1, c.Slabs));
     }
 
     // Plik z poprzedniej wersji programu ma inne kolumny – nie dopisujemy do niego, tylko zmieniamy mu nazwę.

@@ -7,14 +7,15 @@ using CellularAutomata;
 //   dotnet run -c Release -- moj.json         → parametry z innego pliku
 //   dotnet run -c Release -- bench         → porównanie czasu: wektor vs macierz
 //   dotnet run -c Release -- bench-opt     → wersja naiwna vs zoptymalizowana (Lab 8)
+//   dotnet run -c Release -- bench-par     → przyspieszenie i efektywność dla 1–8 wątków (Lab 9)
 //   dotnet run -c Release -- demo          → podgląd MC na małej siatce 2D
 //
 // Struktura:
 //   Core/        – wspólne dla CA i MC: sąsiedztwa i brzegi (CaRules), indeksy sąsiadów, liczenie ziaren
-//   Ca/          – rozrost ziaren CA: wektor, macierz, wersja zoptymalizowana (front)
-//   MonteCarlo/  – rozrost ziaren MC: wersja naiwna, zoptymalizowana, tryb demo
+//   Ca/          – rozrost ziaren CA: wektor, macierz, wersja zoptymalizowana (front), wielowątkowa
+//   MonteCarlo/  – rozrost ziaren MC: wersja naiwna, zoptymalizowana, wielowątkowa (pasy), tryb demo
 //   IO/          – konfiguracja (config.json), log czasów, zapis wyników
-//   Benchmarks/  – porównania wydajności (bench, bench-opt)
+//   Benchmarks/  – porównania wydajności (bench, bench-opt, bench-par)
 //   Gui/         – osobny projekt: interfejs WWW (Lab 5–6)
 
 #if DEBUG
@@ -36,6 +37,11 @@ try
         OptimizationBenchmark.Run(args[1..]);
         return 0;
     }
+    if (argument == "bench-par")
+    {
+        ParallelBenchmark.Run(args[1..]);
+        return 0;
+    }
     if (argument == "demo")
     {
         McDemo.Run();
@@ -46,11 +52,11 @@ try
     var config = SimulationConfig.Load(argument);
     Console.WriteLine($"Konfiguracja: {Path.GetFullPath(argument)}");
     Console.WriteLine($"Algorytm: {config.Algorithm}, siatka {config.SizeX}x{config.SizeY}x{config.SizeZ}, " +
-                      $"sąsiedztwo: {config.Neighbourhood}, BC: {config.Boundary}, SplitInZdim: {config.SplitInZdim}");
+                      $"sąsiedztwo: {config.Neighbourhood}, BC: {config.Boundary}");
     Console.WriteLine(config.Algorithm == SimulationAlgorithm.CA
         ? $"Zarodki: {config.Nucleons}"
         : $"Stany Q: {config.States}, kroki MCS: {config.McSteps}, J: {config.J}, nowy stan: {config.McProposal}");
-    Console.WriteLine($"Wersja: {(config.Optimized ? "zoptymalizowana (Lab 8)" : "naiwna")}");
+    Console.WriteLine($"Wersja: {VersionName(config)}");
 
     //Symulacja
     var log = new SimulationLog();
@@ -108,9 +114,33 @@ catch (Exception ex) when (ex is FormatException or ArgumentException or IOExcep
 }
 return 0;
 
-// Wybór algorytmu (CA/MC) i wersji (naiwna/zoptymalizowana); zwraca siatkę i liczbę kroków.
+static string VersionName(SimulationConfig c) =>
+    c.IsParallel ? $"wielowątkowa (Lab 9), wątki: {c.Threads}, pasy: {c.Slabs}" +
+                   (c.Algorithm == SimulationAlgorithm.MC ? " (MC na pasach – wynik inny niż sekwencyjny, powtarzalny)" : "")
+    : c.Optimized ? "zoptymalizowana (Lab 8)" : "naiwna";
+
+// Wybór algorytmu (CA/MC) i wersji (naiwna/zoptymalizowana/wielowątkowa); zwraca siatkę i liczbę kroków.
 static (int[] Cells, int Steps) Simulate(SimulationConfig c, SimulationLog log)
 {
+    if (c.IsParallel)
+    {
+        if (!c.Optimized)
+            throw new ArgumentException("Wersja wielowątkowa (Threads > 1 albo SplitInZdim > 1) wymaga Optimized = true.");
+        if (c.Threads < 1)
+            throw new ArgumentException("Liczba wątków (Threads) musi być dodatnia.");
+
+        // Pula wątków .NET dokłada wątki stopniowo – bez tego pierwsze kroki szłyby na mniejszej liczbie wątków.
+        ThreadPool.GetMinThreads(out int workers, out int io);
+        ThreadPool.SetMinThreads(Math.Max(workers, c.Threads), io);
+
+        if (c.Algorithm == SimulationAlgorithm.CA)
+            return ParallelFrontierGrainGrowth.Generate(c.SizeX, c.SizeY, c.SizeZ, c.Nucleons, c.Neighbourhood, c.Boundary,
+                                                        c.Seed, c.Threads, c.Slabs, log);
+        return (ParallelMonteCarloGrainGrowth.Generate(c.SizeX, c.SizeY, c.SizeZ, c.States, c.McSteps, c.Neighbourhood,
+                                                       c.Boundary, c.J, c.McProposal, c.Seed, c.Threads, c.Slabs, log),
+                c.McSteps);
+    }
+
     if (c.Algorithm == SimulationAlgorithm.CA)
         return c.Optimized
             ? FrontierGrainGrowth.Generate(c.SizeX, c.SizeY, c.SizeZ, c.Nucleons, c.Neighbourhood, c.Boundary, c.Seed, log)

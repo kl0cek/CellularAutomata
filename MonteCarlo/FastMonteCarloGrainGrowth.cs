@@ -94,12 +94,14 @@ public static class FastMonteCarloGrainGrowth
         return j * different / 2;
     }
 
+    // NewStateBuffer, Gather i CountSame są wspólne z wersją wielowątkową (ParallelMonteCarloGrainGrowth).
+
     // Wartość w nieużytych miejscach bufora – żaden stan MC (1..Q) nie jest jej równy.
     private const int Padding = int.MinValue;
 
     // Bufor na stany sąsiadów zaokrąglony w górę do wielokrotności 4 (26 → 28), żeby liczyć całymi wektorami.
     // Miejsca za ostatnim sąsiadem (26, 27) nigdy nie są nadpisywane, więc Padding wpisujemy raz.
-    private static int[] NewStateBuffer(NeighbourIndex index)
+    internal static int[] NewStateBuffer(NeighbourIndex index)
     {
         var buffer = new int[(index.Count + Vector128<int>.Count - 1) / Vector128<int>.Count * Vector128<int>.Count];
         Array.Fill(buffer, Padding);
@@ -108,7 +110,7 @@ public static class FastMonteCarloGrainGrowth
 
     // Stany sąsiadów do bufora. Przy brzegu pochłaniającym sąsiadów jest mniej – resztę zakrywa Padding,
     // żeby nie liczyć stanów zostawionych przez poprzednią komórkę.
-    private static int Gather(int[] cells, NeighbourIndex index, int i, int[] buffer)
+    internal static int Gather(int[] cells, NeighbourIndex index, int i, int[] buffer)
     {
         int count = index.FillStates(cells, i, buffer);
         if (count < index.Count)
@@ -119,7 +121,7 @@ public static class FastMonteCarloGrainGrowth
     // Ilu sąsiadów ma stan state: po 4 porównania naraz (SIMD). Equals daje -1 tam, gdzie stan się zgadza,
     // więc suma po wszystkich wektorach to minus liczba zgodnych sąsiadów. Bez skoków warunkowych,
     // których procesor nie przewidzi dobrze przy losowych stanach sąsiadów.
-    private static int CountSame(int[] buffer, int state)
+    internal static int CountSame(int[] buffer, int state)
     {
         var target = Vector128.Create(state);
         var matches = Vector128<int>.Zero;

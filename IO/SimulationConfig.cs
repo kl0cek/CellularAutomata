@@ -24,11 +24,25 @@ public sealed class SimulationConfig
     public required Neighbourhood Neighbourhood { get; init; }
     [JsonPropertyName("BC")] public required Boundary Boundary { get; init; }
 
+    // Lab 9: liczba pasów, na które dzielimy siatkę (w osi Z, w 2D – w osi Y). 1 = bez podziału.
     public int SplitInZdim { get; init; } = 1;
     public int Seed { get; init; } = 1;
 
     // Lab 8: true – wersja zoptymalizowana (domyślnie), false – naiwna z projektu 1. Wynik jest ten sam.
     public bool Optimized { get; init; } = true;
+
+    // Lab 9: liczba wątków. 1 i SplitInZdim = 1 → wersja sekwencyjna (Lab 8).
+    public int Threads { get; init; } = 1;
+
+    // Czy liczymy wersją wielowątkową (na pasach). Threads = 1 z SplitInZdim > 1 też – to ten sam algorytm
+    // na jednym wątku, punkt odniesienia do przyspieszenia.
+    [JsonIgnore] public bool IsParallel => Threads > 1 || SplitInZdim > 1;
+
+    // Faktyczna liczba pasów. Bez SplitInZdim: CA – pas na wątek, MC – para pasów (parzysty + nieparzysty) na wątek.
+    // Uwaga: wynik MC zależy od liczby pasów, więc do porównań między liczbą wątków ustaw SplitInZdim jawnie.
+    [JsonIgnore] public int Slabs => !IsParallel ? 1
+        : SplitInZdim > 1 ? SplitInZdim
+        : Algorithm == SimulationAlgorithm.CA ? Threads : 2 * Threads;
 
     // CA: liczba zarodków.
     public int Nucleons { get; init; }
