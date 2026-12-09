@@ -116,12 +116,16 @@ public static class ResultWriter
 
     private const string TimeHeader =
         "date;algorithm;sizeX;sizeY;sizeZ;cells;nucleons_or_states;grains_end;neighbourhood;bc;steps;" +
-        "alloc_ms;init_ms;growth_ms;simulation_ms;file_create_ms;file_write_ms;file_mb;total_ms;threads;slabs";
+        "alloc_ms;init_ms;growth_ms;simulation_ms;file_create_ms;file_write_ms;file_mb;total_ms;threads;slabs;processes";
 
     // Czas symulacji – każde uruchomienie dopisuje jedną linię.
+    // processes > 0 – wersja rozproszona (Lab 10): jeden wątek na proces, pasy wynikają z liczby procesów.
     public static void AppendTime(string path, SimulationConfig c, int steps, int grainsEnd, SimulationLog log,
-                                  double simulationMs, FileWriteTime file, double totalMs)
+                                  double simulationMs, FileWriteTime file, double totalMs, int processes = 0)
     {
+        int threads = processes > 0 ? 1 : c.IsParallel ? c.Threads : 1;
+        int slabs = processes == 0 ? c.Slabs : c.Algorithm == SimulationAlgorithm.CA ? processes : 2 * processes;
+
         CreateDirectoryFor(path);
         MoveAsideIfOldFormat(path);
         bool newFile = !File.Exists(path);
@@ -136,7 +140,7 @@ public static class ResultWriter
             c.Neighbourhood, c.Boundary, steps,
             Format(log.AllocationMs), Format(log.InitMs), Format(log.GrowthMs), Format(simulationMs),
             Format(file.CreateMs), Format(file.WriteMs), Format(file.Bytes / 1e6), Format(totalMs),
-            c.IsParallel ? c.Threads : 1, c.Slabs));
+            threads, slabs, Math.Max(processes, 1)));
     }
 
     // Plik z poprzedniej wersji programu ma inne kolumny – nie dopisujemy do niego, tylko zmieniamy mu nazwę.

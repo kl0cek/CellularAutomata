@@ -99,7 +99,8 @@ public static class ParallelMonteCarloGrainGrowth
     }
 
     // Jeden MCS w obrębie pasa: każda komórka pasa raz, w losowej kolejności. Reguła jak w FastMonteCarloGrainGrowth.
-    private static (int Accepted, double DeltaE) Sweep(int[] cells, int[] order, int start, int end,
+    // internal – tej samej funkcji używa wersja rozproszona (Lab 10).
+    internal static (int Accepted, double DeltaE) Sweep(int[] cells, int[] order, int start, int end,
                                                        NeighbourIndex index, int[] neighbours, Random rng,
                                                        int states, double j, McProposal proposal)
     {
@@ -166,5 +167,5 @@ public static class ParallelMonteCarloGrainGrowth
 
     // Ziarno generatora pasa: zależy tylko od Seed i numeru pasu (nie od liczby wątków). Celowo nie HashCode.Combine –
     // ten w .NET jest losowany przy każdym uruchomieniu programu.
-    private static int SlabSeed(int seed, int slab) => unchecked(seed * 1_000_003 + 7_919 * (slab + 1));
+    internal static int SlabSeed(int seed, int slab) => unchecked(seed * 1_000_003 + 7_919 * (slab + 1));
 }

@@ -28,14 +28,19 @@ public static class CaRules
 
     // Zarodkowanie: losuje N różnych komórek (jako indeksy liniowe x + sizeX * (y + sizeY * z)).
     // Obie wersje dostają te same pozycje, więc startują z identycznego stanu.
-    public static int[] PickNucleiPositions(int cellCount, int nuclei, Random rng)
+    public static int[] PickNucleiPositions(int cellCount, int nuclei, Random rng) =>
+        PickNucleiPositions(cellCount, nuclei, rng, out _);
+
+    // To samo, plus liczba wywołań rng (Lab 10: pozostałe procesy przewijają o tyle swój generator).
+    public static int[] PickNucleiPositions(int cellCount, int nuclei, Random rng, out long draws)
     {
         var taken = new bool[cellCount];
         var positions = new int[nuclei];
+        draws = 0;
         for (int n = 0; n < nuclei; n++)
         {
             int index;
-            do index = rng.Next(cellCount);
+            do { index = rng.Next(cellCount); draws++; }
             while (taken[index]);
             taken[index] = true;
             positions[n] = index;

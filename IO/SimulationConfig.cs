@@ -64,6 +64,12 @@ public sealed class SimulationConfig
         AllowTrailingCommas = true,
     };
 
+    // Lab 10: konfiguracja w wiadomości – proces 0 rozsyła ją pozostałym procesom (ten sam format co plik).
+    public byte[] ToJsonBytes() => JsonSerializer.SerializeToUtf8Bytes(this, Options);
+
+    public static SimulationConfig FromJsonBytes(byte[] json) =>
+        JsonSerializer.Deserialize<SimulationConfig>(json, Options) ?? throw new FormatException("Pusta konfiguracja.");
+
     public static SimulationConfig Load(string path)
     {
         try

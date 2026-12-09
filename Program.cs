@@ -8,6 +8,8 @@ using CellularAutomata;
 //   dotnet run -c Release -- bench         → porównanie czasu: wektor vs macierz
 //   dotnet run -c Release -- bench-opt     → wersja naiwna vs zoptymalizowana (Lab 8)
 //   dotnet run -c Release -- bench-par     → przyspieszenie i efektywność dla 1–8 wątków (Lab 9)
+//   dotnet run -c Release -- mpi 4 config.json → wersja rozproszona (Lab 10): 4 procesy połączone soketami
+//   dotnet run -c Release -- bench-mpi     → przyspieszenie dla 1–8 procesów i porównanie z Lab 9 (Lab 10)
 //   dotnet run -c Release -- demo          → podgląd MC na małej siatce 2D
 //
 // Struktura:
@@ -15,7 +17,8 @@ using CellularAutomata;
 //   Ca/          – rozrost ziaren CA: wektor, macierz, wersja zoptymalizowana (front), wielowątkowa
 //   MonteCarlo/  – rozrost ziaren MC: wersja naiwna, zoptymalizowana, wielowątkowa (pasy), tryb demo
 //   IO/          – konfiguracja (config.json), log czasów, zapis wyników
-//   Benchmarks/  – porównania wydajności (bench, bench-opt, bench-par)
+//   Distributed/ – wersja rozproszona: komunikacja na soketach (Comm), pas z warstwami nadmiarowymi, CA i MC
+//   Benchmarks/  – porównania wydajności (bench, bench-opt, bench-par, bench-mpi)
 //   Gui/         – osobny projekt: interfejs WWW (Lab 5–6)
 
 #if DEBUG
@@ -24,6 +27,21 @@ Console.WriteLine("UWAGA: build Debug – czasy będą zawyżone. Uruchom: dotne
 
 long appStart = Stopwatch.GetTimestamp();
 string argument = args.Length > 0 ? args[0] : "config.json";
+
+// Proces 1..P-1 wersji rozproszonej – uruchamia go proces 0 (Comm.Launch), nie użytkownik.
+if (argument == "mpi-worker")
+{
+    try
+    {
+        DistributedSession.Worker(int.Parse(args[1]), int.Parse(args[2]), int.Parse(args[3]));
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[proces {args[1]}] Błąd: {ex.Message}");
+        return 1;
+    }
+}
 
 try
 {
@@ -42,27 +60,61 @@ try
         ParallelBenchmark.Run(args[1..]);
         return 0;
     }
+    if (argument == "bench-mpi")
+    {
+        DistributedBenchmark.Run(args[1..]);
+        return 0;
+    }
     if (argument == "demo")
     {
         McDemo.Run();
         return 0;
     }
 
+    // Lab 10: mpi <P> [config] – wersja rozproszona na P procesach.
+    int processes = 0;
+    string configPath = argument;
+    if (argument == "mpi")
+    {
+        if (args.Length < 2 || !int.TryParse(args[1], out processes) || processes < 1)
+            throw new ArgumentException("Użycie: mpi <liczba procesów> [plik konfiguracyjny]");
+        configPath = args.Length > 2 ? args[2] : "config.json";
+    }
+
     //Dane początkowe z pliku konfiguracyjnego.
-    var config = SimulationConfig.Load(argument);
-    Console.WriteLine($"Konfiguracja: {Path.GetFullPath(argument)}");
+    var config = SimulationConfig.Load(configPath);
+    Console.WriteLine($"Konfiguracja: {Path.GetFullPath(configPath)}");
     Console.WriteLine($"Algorytm: {config.Algorithm}, siatka {config.SizeX}x{config.SizeY}x{config.SizeZ}, " +
                       $"sąsiedztwo: {config.Neighbourhood}, BC: {config.Boundary}");
     Console.WriteLine(config.Algorithm == SimulationAlgorithm.CA
         ? $"Zarodki: {config.Nucleons}"
         : $"Stany Q: {config.States}, kroki MCS: {config.McSteps}, J: {config.J}, nowy stan: {config.McProposal}");
-    Console.WriteLine($"Wersja: {VersionName(config)}");
+    Console.WriteLine($"Wersja: {VersionName(config, processes)}");
 
     //Symulacja
     var log = new SimulationLog();
-    long start = Stopwatch.GetTimestamp();
-    var (cells, steps) = Simulate(config, log);
-    double simulationMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    int[] cells;
+    int steps;
+    double simulationMs;
+    ProcessStats[]? processStats = null;
+    if (processes > 0)
+    {
+        if (config.Threads > 1 || config.SplitInZdim > 1)
+            Console.WriteLine("(Threads i SplitInZdim pomijam – w wersji rozproszonej pasy wynikają z liczby procesów.)");
+        DistributedSession.Validate(config, processes);
+        long launch = Stopwatch.GetTimestamp();
+        using var session = DistributedSession.Launch(processes);
+        Console.WriteLine($"Uruchomienie i połączenie procesów: {Stopwatch.GetElapsedTime(launch).TotalMilliseconds:F1} ms");
+        long start = Stopwatch.GetTimestamp();
+        (cells, steps, processStats) = session.Run(config, log);
+        simulationMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    }
+    else
+    {
+        long start = Stopwatch.GetTimestamp();
+        (cells, steps) = Simulate(config, log);
+        simulationMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    }
 
     Console.WriteLine($"\nAlokacja pamięci: {log.AllocationMs,10:F3} ms");
     Console.WriteLine($"Stan początkowy:  {log.InitMs,10:F3} ms\n");
@@ -86,6 +138,14 @@ try
         }
     }
     Console.WriteLine($"\nSymulacja razem: {simulationMs:F2} ms ({steps} kroków)");
+    if (processStats != null)
+    {
+        Console.WriteLine($"\n{"Proces",6} {"Warstwy",8} {"Czas [ms]",10} {"Komunikacja [ms]",17} {"Udział",7} {"Wysłane [MB]",13} {"Pamięć [MB]",12}");
+        foreach (var p in processStats)
+            Console.WriteLine($"{p.Rank,6} {p.Layers,8} {p.TotalMs,10:F1} {p.CommMs,17:F1} {p.CommMs / p.TotalMs,7:P0} {p.SentMb,13:F2} {p.MemoryMb,12:F1}");
+        Console.WriteLine("Komunikacja = czas w Send/Recv, razem z czekaniem na innych. Pamięć = zestaw roboczy procesu " +
+                          "(proces 0 trzyma też całą siatkę do zapisu).");
+    }
 
     // Liczba ziaren na końcu (spójne obszary o tym samym ID) – poza pomiarem czasu symulacji.
     int grains = config.Optimized
@@ -103,7 +163,7 @@ try
     //Zapis czasu
     ResultWriter.WriteStepTimes(config.StepTimePath, log);
     double totalMs = Stopwatch.GetElapsedTime(appStart).TotalMilliseconds;
-    ResultWriter.AppendTime(config.TimePath, config, steps, grains, log, simulationMs, file, totalMs);
+    ResultWriter.AppendTime(config.TimePath, config, steps, grains, log, simulationMs, file, totalMs, processes);
     Console.WriteLine($"Czasy: {Path.GetFullPath(config.TimePath)}, {Path.GetFullPath(config.StepTimePath)}");
     Console.WriteLine($"Całość: {totalMs:F2} ms");
 }
@@ -114,8 +174,11 @@ catch (Exception ex) when (ex is FormatException or ArgumentException or IOExcep
 }
 return 0;
 
-static string VersionName(SimulationConfig c) =>
-    c.IsParallel ? $"wielowątkowa (Lab 9), wątki: {c.Threads}, pasy: {c.Slabs}" +
+static string VersionName(SimulationConfig c, int processes) =>
+    processes > 0 ? $"rozproszona (Lab 10), procesy: {processes}, pasy: " +
+                    (c.Algorithm == SimulationAlgorithm.CA ? $"{processes} (wynik identyczny z sekwencyjnym)"
+                                                           : $"{2 * processes} (wynik jak Lab 9 z {2 * processes} pasami)")
+    : c.IsParallel ? $"wielowątkowa (Lab 9), wątki: {c.Threads}, pasy: {c.Slabs}" +
                    (c.Algorithm == SimulationAlgorithm.MC ? " (MC na pasach – wynik inny niż sekwencyjny, powtarzalny)" : "")
     : c.Optimized ? "zoptymalizowana (Lab 8)" : "naiwna";
 

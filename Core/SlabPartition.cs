@@ -17,6 +17,8 @@ public sealed class SlabPartition
         if (count < 1 || count > Layers)
             throw new ArgumentException($"Liczba pasów (SplitInZdim) musi być od 1 do {Layers} (rozmiar w osi {Axis}).");
 
+        LayerSize = layerSize;
+
         // Warstwy dzielimy możliwie równo: pierwsze pasy dostają o jedną warstwę więcej, jeśli się nie dzieli.
         _bounds = new int[count + 1];
         for (int s = 0; s <= count; s++)
@@ -26,6 +28,11 @@ public sealed class SlabPartition
     public int Count => _bounds.Length - 1;
     public int Layers { get; }  // liczba warstw w osi podziału
     public char Axis { get; }   // 'Z' albo 'Y' (2D)
+    public int LayerSize { get; } // liczba komórek w jednej warstwie
+
+    // Pierwsza warstwa pasa i liczba jego warstw (Lab 10: pas procesu).
+    public int FirstLayer(int slab) => _bounds[slab] / LayerSize;
+    public int LayerCount(int slab) => (_bounds[slab + 1] - _bounds[slab]) / LayerSize;
 
     public int Start(int slab) => _bounds[slab];
     public int End(int slab) => _bounds[slab + 1];

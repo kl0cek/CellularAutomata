@@ -12,10 +12,11 @@ namespace CellularAutomata;
 //   B (sekwencyjnie) – jedno przejście po froncie w kolejności indeksów: rng.Next(ties) jak w wersji sekwencyjnej,
 //   C (równolegle)   – wpisanie nowych ID do siatki i przygotowanie frontu na następny krok.
 // Faza B to jedno losowanie na komórkę frontu – najdroższe (zliczanie sąsiadów) jest w fazie A.
+// Fazy (MarkFront, EvaluateFront, DrawTies, ApplyChanges) są internal – używa ich też wersja rozproszona (Lab 10).
 public static class ParallelFrontierGrainGrowth
 {
     // Dane jednego pasa. Każdy pas ma własne listy i bufory, więc wątki nie dzielą niczego poza siatką.
-    private sealed class Slab
+    internal sealed class Slab
     {
         public int Start, End;                 // zakres indeksów [Start, End)
         public List<int> Filled = new();       // komórki tego pasa zapełnione w poprzednim kroku
@@ -85,15 +86,7 @@ public static class ParallelFrontierGrainGrowth
             int changed = 0;
             foreach (var slab in slabs)
             {
-                for (int k = 0; k < slab.Front.Count; k++)
-                {
-                    int ties = slab.Ties[k];
-                    if (ties == 0)
-                        continue; // brak sąsiadów-ziaren: PickMostFrequent nie losuje (w praktyce nie występuje)
-                    int pick = rng.Next(ties);
-                    if (ties > 1)
-                        slab.Result[k] = slab.Candidates[slab.Result[k] + pick];
-                }
+                DrawTies(slab, rng);
                 changed += slab.Front.Count;
             }
 
@@ -111,7 +104,7 @@ public static class ParallelFrontierGrainGrowth
         return (cells, steps);
     }
 
-    private static void MarkFront(Slab slab, int[] cells, bool[] inFront, NeighbourIndex index)
+    internal static void MarkFront(Slab slab, int[] cells, bool[] inFront, NeighbourIndex index)
     {
         var neighbours = slab.Neighbours;
         foreach (int c in slab.Filled)
@@ -127,7 +120,7 @@ public static class ParallelFrontierGrainGrowth
     }
 
     // Front pasa w kolejności indeksów. Znaczniki przeglądamy przez IndexOf (wektorowo), bo zwykle są rzadkie.
-    private static void EvaluateFront(Slab slab, int[] cells, bool[] inFront, NeighbourIndex index)
+    internal static void EvaluateFront(Slab slab, int[] cells, bool[] inFront, NeighbourIndex index)
     {
         slab.Front.Clear();
         slab.Ties.Clear();
@@ -178,7 +171,31 @@ public static class ParallelFrontierGrainGrowth
         }
     }
 
-    private static void ApplyChanges(Slab slab, int[] cells)
+    // Faza B dla jednego pasa: rng.Next(ties) dla każdej komórki frontu z sąsiadami-ziarnami, w kolejności indeksów.
+    internal static void DrawTies(Slab slab, Random rng)
+    {
+        for (int k = 0; k < slab.Front.Count; k++)
+        {
+            int ties = slab.Ties[k];
+            if (ties == 0)
+                continue; // brak sąsiadów-ziaren: PickMostFrequent nie losuje (w praktyce nie występuje)
+            int pick = rng.Next(ties);
+            if (ties > 1)
+                slab.Result[k] = slab.Candidates[slab.Result[k] + pick];
+        }
+    }
+
+    // Ile liczb losowych zużyje DrawTies (komórki frontu z co najmniej jednym sąsiadem-ziarnem).
+    internal static int CountDraws(Slab slab)
+    {
+        int draws = 0;
+        foreach (int ties in slab.Ties)
+            if (ties > 0)
+                draws++;
+        return draws;
+    }
+
+    internal static void ApplyChanges(Slab slab, int[] cells)
     {
         for (int k = 0; k < slab.Front.Count; k++)
             cells[slab.Front[k]] = slab.Result[k];
