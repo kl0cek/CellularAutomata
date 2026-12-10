@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace CellularAutomata;
 
-// Rozrost ziaren CA – wersja rozproszona (Lab 10), model pamięci rozproszonej: P procesów, każdy ma tylko swój pas
+// Rozrost ziaren CA – wersja rozproszona (Lab 10–11), model pamięci rozproszonej: P procesów, każdy ma tylko swój pas
 // siatki (warstwy w osi Z, w 2D – Y) i po jednej warstwie nadmiarowej z każdej strony (HaloGrid).
 //
 // Przebieg:
@@ -14,7 +14,7 @@ namespace CellularAutomata;
 //      B. losowanie remisów – patrz niżej,
 //      C. wpisanie zmian, wymiana warstw nadmiarowych z sąsiadami (komórki zapełnione u sąsiada przy granicy
 //         dokładamy do „zapełnionych”, bo od nich rośnie front po mojej stronie).
-//   4. Proces 0 zbiera pasy w całą siatkę.
+//   Wynik zostaje w pasach – zebranie albo równoległy zapis robi DistributedSession.
 //
 // Wynik jest identyczny co do bitu z wersją sekwencyjną. Wersja sekwencyjna losuje remisy jednym generatorem,
 // w kolejności indeksów, czyli: najpierw wszystkie komórki frontu procesu 0, potem procesu 1 itd. Każdy proces ma
@@ -23,30 +23,37 @@ namespace CellularAutomata;
 //   - proces r przewija generator o losowania procesów 0..r-1, losuje swoje i przewija o resztę.
 // Po kroku wszystkie generatory są w tym samym stanie, a każdy proces wylosował dokładnie te liczby, które w wersji
 // sekwencyjnej przypadłyby jego komórkom. Przewijanie to jedno wywołanie rng na komórkę frontu (tanie wobec fazy A).
+//
+// Lab 11 (MpiMessaging.Packed) – ten sam algorytm, inna komunikacja:
+//   - warstwy wysyłane spakowane (tylko zmienione komórki – HaloGrid),
+//   - Allgather bez pośrednika (każdy do każdego zamiast przez proces 0),
+//   - nakładanie: po wysłaniu warstw proces od razu znakuje front od własnych nowych komórek, a warstwy sąsiadów
+//     odbiera dopiero potem – w tym czasie wiadomości są w drodze.
 public static class DistributedFrontierGrainGrowth
 {
-    private const int TagNuclei = 10;
+    private const int TagDraws = 10, TagNuclei = 11;
 
-    // Zwraca całą siatkę w procesie 0 (w pozostałych null) i liczbę kroków (we wszystkich).
-    public static (int[]? Cells, int Steps) Generate(Comm comm, int sizeX, int sizeY, int sizeZ, int nuclei,
-                                                      Neighbourhood neighbourhood, Boundary boundary, int seed,
-                                                      SimulationLog? log = null)
+    public static SlabResult Generate(Comm comm, int sizeX, int sizeY, int sizeZ, int nuclei,
+                                      Neighbourhood neighbourhood, Boundary boundary, int seed,
+                                      MpiMessaging messaging, SimulationLog? log = null)
     {
         CaRules.Validate(sizeX, sizeY, sizeZ, nuclei);
         var partition = new SlabPartition(sizeX, sizeY, sizeZ, comm.Size); // pas na proces
         int cellCount = sizeX * sizeY * sizeZ;
+        bool packed = messaging == MpiMessaging.Packed;
         var rng = new Random(seed);
 
         // Alokacja: tylko własny pas + 2 warstwy nadmiarowe.
         long t = Stopwatch.GetTimestamp();
         var grid = new HaloGrid(comm, sizeX, sizeY, sizeZ, neighbourhood, boundary,
-                                partition.FirstLayer(comm.Rank), partition.LayerCount(comm.Rank));
+                                partition.FirstLayer(comm.Rank), partition.LayerCount(comm.Rank), messaging);
         var inFront = new bool[grid.Cells.Length];
         var slab = new ParallelFrontierGrainGrowth.Slab
         {
             Start = grid.OwnedStart, End = grid.OwnedEnd,
             Neighbours = new int[grid.Index.Count], Ids = new int[grid.Index.Count], Hits = new int[grid.Index.Count],
         };
+        var ghostFilled = new List<int>(); // Packed: komórki nadmiarowe zapełnione w ostatnim kroku
         if (log != null)
             log.AllocationMs = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
 
@@ -54,6 +61,7 @@ public static class DistributedFrontierGrainGrowth
         t = Stopwatch.GetTimestamp();
         ScatterNuclei(comm, grid, partition, cellCount, nuclei, rng, slab.Filled);
         grid.Exchange(slab.Filled);
+        ParallelFrontierGrainGrowth.MarkFront(slab, grid.Cells, inFront, grid.Index);
         if (log != null)
             log.InitMs = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
 
@@ -65,15 +73,14 @@ public static class DistributedFrontierGrainGrowth
         {
             long stepStart = Stopwatch.GetTimestamp();
 
-            // A. Front własnego pasa (od komórek zapełnionych w poprzednim kroku – własnych i nadmiarowych).
-            ParallelFrontierGrainGrowth.MarkFront(slab, grid.Cells, inFront, grid.Index);
+            // A. Front własnego pasa (znaczniki ustawione na końcu poprzedniego kroku).
             ParallelFrontierGrainGrowth.EvaluateFront(slab, grid.Cells, inFront, grid.Index);
 
             // B. Ile losowań i zapełnień ma każdy proces → przewinięcie generatora i własne losowania.
             int draws = ParallelFrontierGrainGrowth.CountDraws(slab);
             mine[0] = draws;
             mine[1] = slab.Front.Count;
-            int[] all = comm.Allgather(mine);
+            int[] all = packed ? comm.AllgatherDirect<int>(mine) : comm.Allgather<int>(mine);
             long drawsBefore = 0, drawsTotal = 0;
             int changed = 0;
             for (int r = 0; r < comm.Size; r++)
@@ -87,9 +94,23 @@ public static class DistributedFrontierGrainGrowth
             ParallelFrontierGrainGrowth.DrawTies(slab, rng);
             Skip(rng, drawsTotal - drawsBefore - draws);
 
-            // C. Zmiany we własnym pasie, potem wymiana granic z sąsiadami.
+            // C. Zmiany we własnym pasie, wymiana granic z sąsiadami i znaczniki frontu na następny krok.
             ParallelFrontierGrainGrowth.ApplyChanges(slab, grid.Cells); // slab.Filled = właśnie zapełnione
-            grid.Exchange(slab.Filled);
+            if (packed)
+            {
+                grid.SendFirstLayer();
+                grid.SendLastLayer();
+                ParallelFrontierGrainGrowth.MarkFront(slab, grid.Cells, inFront, grid.Index); // warstwy są w drodze
+                ghostFilled.Clear();
+                grid.ReceiveUpperGhost(ghostFilled);
+                grid.ReceiveLowerGhost(ghostFilled);
+                ParallelFrontierGrainGrowth.MarkFront(ghostFilled, slab.Neighbours, grid.Cells, inFront, grid.Index);
+            }
+            else
+            {
+                grid.Exchange(slab.Filled); // Lab 10: najpierw cała wymiana, potem znaczniki
+                ParallelFrontierGrainGrowth.MarkFront(slab, grid.Cells, inFront, grid.Index);
+            }
 
             emptyCells -= changed;
             steps++;
@@ -99,42 +120,42 @@ public static class DistributedFrontierGrainGrowth
                 break; // zabezpieczenie jak w wersji sekwencyjnej
         }
 
-        return (grid.GatherToRoot(cellCount, partition.Start), steps);
+        return new SlabResult(grid, partition.Start, steps);
     }
 
-    // Proces 0 losuje zarodki dla całej siatki i rozsyła: do procesu r idzie [liczba losowań (2 × int), pary (indeks, ID)…]
-    // tylko dla zarodków z jego pasa. Liczbę losowań dostają wszyscy – o tyle przewijają swój generator.
+    // Proces 0 losuje zarodki dla całej siatki i rozsyła: każdy proces dostaje liczbę losowań (o tyle przewija swój
+    // generator) i tablicę struktur Nucleus – tylko zarodki z jego pasa.
     private static void ScatterNuclei(Comm comm, HaloGrid grid, SlabPartition partition, int cellCount, int nuclei,
                                       Random rng, List<int> filled)
     {
-        int[] message;
+        Nucleus[] mine;
         if (comm.Rank == 0)
         {
             var positions = CaRules.PickNucleiPositions(cellCount, nuclei, rng, out long draws);
-            var perRank = new List<int>[comm.Size];
+            var perRank = new List<Nucleus>[comm.Size];
             for (int r = 0; r < comm.Size; r++)
-                perRank[r] = [(int)draws, (int)(draws >> 32)];
+                perRank[r] = new List<Nucleus>();
             for (int n = 0; n < nuclei; n++)
-            {
-                int r = OwnerOf(partition, positions[n]);
-                perRank[r].Add(positions[n]);
-                perRank[r].Add(n + 1);
-            }
+                perRank[OwnerOf(partition, positions[n])].Add(new Nucleus(positions[n], n + 1));
             for (int r = 1; r < comm.Size; r++)
-                comm.Send(r, TagNuclei, perRank[r].ToArray());
-            message = perRank[0].ToArray();
+            {
+                comm.Send<long>(r, TagDraws, [draws]);
+                comm.Send<Nucleus>(r, TagNuclei, perRank[r].ToArray());
+            }
+            mine = perRank[0].ToArray();
         }
         else
         {
-            message = comm.RecvInts(0, TagNuclei);
-            long draws = (uint)message[0] | ((long)message[1] << 32);
-            Skip(rng, draws);
+            Span<long> draws = stackalloc long[1];
+            comm.Recv(0, TagDraws, draws);
+            Skip(rng, draws[0]);
+            mine = comm.RecvArray<Nucleus>(0, TagNuclei);
         }
 
-        for (int k = 2; k < message.Length; k += 2)
+        foreach (var nucleus in mine)
         {
-            int local = message[k] - grid.GlobalOffset;
-            grid.Cells[local] = message[k + 1];
+            int local = nucleus.Index - grid.GlobalOffset;
+            grid.Cells[local] = nucleus.Id;
             filled.Add(local);
         }
     }

@@ -2,9 +2,15 @@ using System.Diagnostics;
 
 namespace CellularAutomata;
 
-// Statystyki jednego procesu po symulacji: ile warstw liczył, ile trwało (razem i w komunikacji), ile wysłał,
-// ile pamięci zajmował (zestaw roboczy procesu po symulacji).
-public readonly record struct ProcessStats(int Rank, int Layers, double TotalMs, double CommMs, double SentMb, double MemoryMb);
+// Wynik symulacji w jednym procesie: jego pas (z warstwami nadmiarowymi), granice pasów wszystkich procesów
+// (RankStart(r) – globalny indeks pierwszej komórki procesu r, RankStart(P) – koniec siatki) i liczba kroków.
+public sealed record SlabResult(HaloGrid Grid, Func<int, int> RankStart, int Steps);
+
+// Wynik w procesie 0. File != null – plik zapisały procesy równolegle (Lab 11); null – zapisuje go wywołujący
+// z Cells (Lab 10: zebranie siatki i zapis przez proces 0).
+// SimulationMs – sama symulacja (od wspólnego startu); GatherMs – zebranie siatki w procesie 0.
+public sealed record DistributedRun(int[] Cells, int Steps, ProcessStats[] Stats, double SimulationMs,
+                                    double GatherMs, FileWriteTime? File);
 
 // Lab 10: grupa P procesów gotowa do liczenia symulacji (≈ program MPI uruchomiony przez mpirun -np P).
 //
@@ -13,6 +19,8 @@ public readonly record struct ProcessStats(int Rank, int Layers, double TotalMs,
 //
 // Run: proces 0 rozsyła konfigurację (JSON) do wszystkich (≈ MPI_Bcast) – pozostałe procesy znają tylko swój
 // numer i port procesu 0. Potem wszyscy liczą tę samą symulację, każdy swój pas. Pusta wiadomość = koniec pracy.
+// Po symulacji (Lab 11): zapis równoległy (SharedFile / FilePerProcess), potem zebranie siatki w procesie 0
+// (liczenie ziaren i sprawdzanie zgodności – poza czasem symulacji i zapisu).
 public sealed class DistributedSession : IDisposable
 {
     private readonly Comm _comm;
@@ -43,14 +51,13 @@ public sealed class DistributedSession : IDisposable
         }
     }
 
-    // Proces 0: symulacja na całej grupie. Zwraca siatkę, liczbę kroków i statystyki każdego procesu.
-    public (int[] Cells, int Steps, ProcessStats[] Stats) Run(SimulationConfig config, SimulationLog? log = null)
+    // Proces 0: symulacja na całej grupie.
+    public DistributedRun Run(SimulationConfig config, SimulationLog? log = null)
     {
         Validate(config, _comm.Size);
         var job = config.ToJsonBytes();
         _comm.Bcast(ref job);
-        var (cells, steps, stats) = Execute(_comm, config, log);
-        return (cells!, steps, stats!);
+        return Execute(_comm, config, log)!;
     }
 
     // Proces 1..P-1 (Program: mpi-worker <rank> <size> <port>): czeka na kolejne zadania od procesu 0.
@@ -67,42 +74,34 @@ public sealed class DistributedSession : IDisposable
         }
     }
 
-    private static (int[]? Cells, int Steps, ProcessStats[]? Stats) Execute(Comm comm, SimulationConfig c, SimulationLog? log)
+    private static DistributedRun? Execute(Comm comm, SimulationConfig c, SimulationLog? log)
     {
         comm.Barrier(); // wszyscy startują razem – czas liczymy od tego miejsca
         comm.ResetStats();
         long start = Stopwatch.GetTimestamp();
 
-        int[]? cells;
-        int steps;
-        if (c.Algorithm == SimulationAlgorithm.CA)
-            (cells, steps) = DistributedFrontierGrainGrowth.Generate(comm, c.SizeX, c.SizeY, c.SizeZ, c.Nucleons,
-                                                                     c.Neighbourhood, c.Boundary, c.Seed, log);
-        else
-            (cells, steps) = (DistributedMonteCarloGrainGrowth.Generate(comm, c.SizeX, c.SizeY, c.SizeZ, c.States, c.McSteps,
-                                                                        c.Neighbourhood, c.Boundary, c.J, c.McProposal,
-                                                                        c.Seed, log), c.McSteps);
+        var result = c.Algorithm == SimulationAlgorithm.CA
+            ? DistributedFrontierGrainGrowth.Generate(comm, c.SizeX, c.SizeY, c.SizeZ, c.Nucleons, c.Neighbourhood,
+                                                      c.Boundary, c.Seed, c.Messaging, log)
+            : DistributedMonteCarloGrainGrowth.Generate(comm, c.SizeX, c.SizeY, c.SizeZ, c.States, c.McSteps,
+                                                        c.Neighbourhood, c.Boundary, c.J, c.McProposal, c.Seed,
+                                                        c.Messaging, log);
+        double simulationMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        var mine = new ProcessStats(comm.Rank, result.Grid.Layers, simulationMs, comm.CommMs, comm.SendMs, comm.BytesSent / 1e6,
+                                    Process.GetCurrentProcess().WorkingSet64 / 1e6);
 
-        double totalMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        double commMs = comm.CommMs;
-        double sentMb = comm.BytesSent / 1e6;
-        double memoryMb = Process.GetCurrentProcess().WorkingSet64 / 1e6;
-        var all = comm.Gather([totalMs, commMs, sentMb, memoryMb]);
-        if (all == null)
-            return (null, steps, null);
+        // Lab 11: zapis równoległy – każdy proces swój pas.
+        FileWriteTime? file = null;
+        if (c.ParallelOutput != MpiOutput.Gather && !string.IsNullOrEmpty(c.MorphologyPath))
+            file = ParallelFileWriter.Write(comm, result.Grid, c.SizeX, c.SizeY, c.SizeZ, c.MorphologyPath, c.ParallelOutput);
 
-        var stats = new ProcessStats[comm.Size];
-        for (int r = 0; r < comm.Size; r++)
-            stats[r] = new ProcessStats(r, LayersOf(c, comm.Size, r), all[4 * r], all[4 * r + 1], all[4 * r + 2], all[4 * r + 3]);
-        return (cells, steps, stats);
-    }
+        // Zebranie siatki w procesie 0: Lab 10 – do zapisu; zawsze – do liczenia ziaren i sprawdzania zgodności.
+        long gather = Stopwatch.GetTimestamp();
+        var cells = result.Grid.GatherToRoot(c.SizeX * c.SizeY * c.SizeZ, result.RankStart);
+        double gatherMs = Stopwatch.GetElapsedTime(gather).TotalMilliseconds;
 
-    private static int LayersOf(SimulationConfig c, int processes, int rank)
-    {
-        if (c.Algorithm == SimulationAlgorithm.CA)
-            return new SlabPartition(c.SizeX, c.SizeY, c.SizeZ, processes).LayerCount(rank);
-        var partition = DistributedMonteCarloGrainGrowth.Partition(c.SizeX, c.SizeY, c.SizeZ, processes);
-        return partition.LayerCount(2 * rank) + partition.LayerCount(2 * rank + 1);
+        var stats = comm.Gather<ProcessStats>([mine]);
+        return cells == null ? null : new DistributedRun(cells, result.Steps, stats!, simulationMs, gatherMs, file);
     }
 
     // Koniec: pusta wiadomość zamiast konfiguracji – procesy wychodzą z pętli, potem zamykamy połączenia.

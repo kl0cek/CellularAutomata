@@ -104,10 +104,13 @@ public static class ParallelFrontierGrainGrowth
         return (cells, steps);
     }
 
-    internal static void MarkFront(Slab slab, int[] cells, bool[] inFront, NeighbourIndex index)
+    internal static void MarkFront(Slab slab, int[] cells, bool[] inFront, NeighbourIndex index) =>
+        MarkFront(slab.Filled, slab.Neighbours, cells, inFront, index);
+
+    // To samo dla dowolnej listy zapełnionych komórek (Lab 11: osobno własne i te z warstw nadmiarowych).
+    internal static void MarkFront(List<int> filled, int[] neighbours, int[] cells, bool[] inFront, NeighbourIndex index)
     {
-        var neighbours = slab.Neighbours;
-        foreach (int c in slab.Filled)
+        foreach (int c in filled)
         {
             int count = index.Fill(c, neighbours);
             for (int k = 0; k < count; k++)

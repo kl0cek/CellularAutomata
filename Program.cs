@@ -10,6 +10,7 @@ using CellularAutomata;
 //   dotnet run -c Release -- bench-par     → przyspieszenie i efektywność dla 1–8 wątków (Lab 9)
 //   dotnet run -c Release -- mpi 4 config.json → wersja rozproszona (Lab 10): 4 procesy połączone soketami
 //   dotnet run -c Release -- bench-mpi     → przyspieszenie dla 1–8 procesów i porównanie z Lab 9 (Lab 10)
+//   dotnet run -c Release -- bench-mpi-opt → komunikaty spakowane i równoległy zapis vs Lab 10 (Lab 11)
 //   dotnet run -c Release -- demo          → podgląd MC na małej siatce 2D
 //
 // Struktura:
@@ -18,7 +19,7 @@ using CellularAutomata;
 //   MonteCarlo/  – rozrost ziaren MC: wersja naiwna, zoptymalizowana, wielowątkowa (pasy), tryb demo
 //   IO/          – konfiguracja (config.json), log czasów, zapis wyników
 //   Distributed/ – wersja rozproszona: komunikacja na soketach (Comm), pas z warstwami nadmiarowymi, CA i MC
-//   Benchmarks/  – porównania wydajności (bench, bench-opt, bench-par, bench-mpi)
+//   Benchmarks/  – porównania wydajności (bench, bench-opt, bench-par, bench-mpi, bench-mpi-opt)
 //   Gui/         – osobny projekt: interfejs WWW (Lab 5–6)
 
 #if DEBUG
@@ -65,6 +66,11 @@ try
         DistributedBenchmark.Run(args[1..]);
         return 0;
     }
+    if (argument == "bench-mpi-opt")
+    {
+        DistributedOptBenchmark.Run(args[1..]);
+        return 0;
+    }
     if (argument == "demo")
     {
         McDemo.Run();
@@ -96,7 +102,7 @@ try
     int[] cells;
     int steps;
     double simulationMs;
-    ProcessStats[]? processStats = null;
+    DistributedRun? run = null;
     if (processes > 0)
     {
         if (config.Threads > 1 || config.SplitInZdim > 1)
@@ -105,9 +111,8 @@ try
         long launch = Stopwatch.GetTimestamp();
         using var session = DistributedSession.Launch(processes);
         Console.WriteLine($"Uruchomienie i połączenie procesów: {Stopwatch.GetElapsedTime(launch).TotalMilliseconds:F1} ms");
-        long start = Stopwatch.GetTimestamp();
-        (cells, steps, processStats) = session.Run(config, log);
-        simulationMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        run = session.Run(config, log);
+        (cells, steps, simulationMs) = (run.Cells, run.Steps, run.SimulationMs);
     }
     else
     {
@@ -138,13 +143,15 @@ try
         }
     }
     Console.WriteLine($"\nSymulacja razem: {simulationMs:F2} ms ({steps} kroków)");
-    if (processStats != null)
+    if (run != null)
     {
-        Console.WriteLine($"\n{"Proces",6} {"Warstwy",8} {"Czas [ms]",10} {"Komunikacja [ms]",17} {"Udział",7} {"Wysłane [MB]",13} {"Pamięć [MB]",12}");
-        foreach (var p in processStats)
-            Console.WriteLine($"{p.Rank,6} {p.Layers,8} {p.TotalMs,10:F1} {p.CommMs,17:F1} {p.CommMs / p.TotalMs,7:P0} {p.SentMb,13:F2} {p.MemoryMb,12:F1}");
-        Console.WriteLine("Komunikacja = czas w Send/Recv, razem z czekaniem na innych. Pamięć = zestaw roboczy procesu " +
-                          "(proces 0 trzyma też całą siatkę do zapisu).");
+        Console.WriteLine($"\n{"Proces",6} {"Warstwy",8} {"Czas [ms]",10} {"Komunikacja [ms]",17} {"Udział",7} {"w tym wysyłanie",16} {"Wysłane [MB]",13} {"Pamięć [MB]",12}");
+        foreach (var p in run.Stats)
+            Console.WriteLine($"{p.Rank,6} {p.Layers,8} {p.TotalMs,10:F1} {p.CommMs,17:F1} {p.CommMs / p.TotalMs,7:P0} {p.SendMs,13:F1} ms {p.SentMb,13:F2} {p.MemoryMb,12:F1}");
+        Console.WriteLine("Komunikacja = czas w Send/Recv, razem z czekaniem na innych; wysyłanie = samo przekazanie danych do gniazda.");
+        Console.WriteLine("Pamięć = zestaw roboczy procesu po symulacji.");
+        Console.WriteLine($"Zebranie siatki w procesie 0: {run.GatherMs:F1} ms" +
+                          (run.File == null ? " (do zapisu pliku)" : " (tylko do liczenia ziaren – plik zapisały procesy)"));
     }
 
     // Liczba ziaren na końcu (spójne obszary o tym samym ID) – poza pomiarem czasu symulacji.
@@ -153,11 +160,17 @@ try
         : GrainAnalysis.CountGrains(cells, config.SizeX, config.SizeY, config.SizeZ, config.Neighbourhood, config.Boundary);
     Console.WriteLine($"Ziarna na końcu: {grains:N0}, średnia wielkość: {(double)cells.Length / grains:F1} komórek");
 
-    // Zapis mikrostruktury
-    var file = config.Optimized
-        ? ResultWriter.WriteMorphologyFast(config.MorphologyPath, config.SizeX, config.SizeY, config.SizeZ, cells)
-        : ResultWriter.WriteMorphology(config.MorphologyPath, config.SizeX, config.SizeY, config.SizeZ, cells);
-    Console.WriteLine($"Plik {Path.GetFullPath(config.MorphologyPath)} ({file.Bytes / 1e6:F1} MB):");
+    // Zapis mikrostruktury (Lab 11: w wersji rozproszonej mógł go już zrobić każdy proces dla swojego pasa)
+    var file = run?.File
+        ?? (config.Optimized
+            ? ResultWriter.WriteMorphologyFast(config.MorphologyPath, config.SizeX, config.SizeY, config.SizeZ, cells)
+            : ResultWriter.WriteMorphology(config.MorphologyPath, config.SizeX, config.SizeY, config.SizeZ, cells));
+    if (run?.File != null && config.ParallelOutput == MpiOutput.FilePerProcess)
+        Console.WriteLine($"Pliki {Path.GetFullPath(ParallelFileWriter.PartPath(config.MorphologyPath, 0))} … " +
+                          $"p{processes - 1:D2} – plik na proces, razem {file.Bytes / 1e6:F1} MB:");
+    else
+        Console.WriteLine($"Plik {Path.GetFullPath(config.MorphologyPath)} ({file.Bytes / 1e6:F1} MB" +
+                          (run?.File != null ? ", zapis równoległy – wszystkie procesy do jednego pliku" : "") + "):");
     Console.WriteLine($"  utworzenie: {file.CreateMs:F3} ms, zapis: {file.WriteMs:F3} ms");
 
     //Zapis czasu
@@ -175,9 +188,10 @@ catch (Exception ex) when (ex is FormatException or ArgumentException or IOExcep
 return 0;
 
 static string VersionName(SimulationConfig c, int processes) =>
-    processes > 0 ? $"rozproszona (Lab 10), procesy: {processes}, pasy: " +
+    processes > 0 ? $"rozproszona (Lab 10–11), procesy: {processes}, pasy: " +
                     (c.Algorithm == SimulationAlgorithm.CA ? $"{processes} (wynik identyczny z sekwencyjnym)"
-                                                           : $"{2 * processes} (wynik jak Lab 9 z {2 * processes} pasami)")
+                                                           : $"{2 * processes} (wynik jak Lab 9 z {2 * processes} pasami)") +
+                    $", komunikaty: {c.Messaging}, zapis: {c.ParallelOutput}"
     : c.IsParallel ? $"wielowątkowa (Lab 9), wątki: {c.Threads}, pasy: {c.Slabs}" +
                    (c.Algorithm == SimulationAlgorithm.MC ? " (MC na pasach – wynik inny niż sekwencyjny, powtarzalny)" : "")
     : c.Optimized ? "zoptymalizowana (Lab 8)" : "naiwna";

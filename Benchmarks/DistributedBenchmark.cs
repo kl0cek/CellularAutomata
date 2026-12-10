@@ -15,6 +15,7 @@ namespace CellularAutomata;
 //   Komunikacja               – średni udział czasu w Send/Recv (z czekaniem na innych) w czasie procesu.
 // „Zgodne”: CA – siatka identyczna z sekwencyjną; MC – identyczna z Lab 9 z 2P pasami.
 // Czas wersji rozproszonej: od wspólnego startu procesów do zebrania wyniku w procesie 0 (bez uruchamiania procesów).
+// Mierzy wariant z Lab 10 (Messaging = Basic, zebranie siatki w procesie 0); usprawnienia z Lab 11 – bench-mpi-opt.
 // Wyniki: OutputTXT/bench-mpi.csv.
 public static class DistributedBenchmark
 {
@@ -123,15 +124,14 @@ public static class DistributedBenchmark
     }
 
     // Czas procesu 0 od wspólnego startu do zebrania wyniku – średnia z powtórzeń; zwraca też ostatni wynik.
-    private static (double Ms, (int[] Cells, int Steps, ProcessStats[] Stats) Last) MeasureDistributed(
-        DistributedSession session, SimulationConfig config)
+    private static (double Ms, DistributedRun Last) MeasureDistributed(DistributedSession session, SimulationConfig config)
     {
         double total = 0;
-        (int[] Cells, int Steps, ProcessStats[] Stats) last = default;
+        DistributedRun last = null!;
         for (int r = 0; r < Repetitions; r++)
         {
             last = session.Run(config);
-            total += last.Stats[0].TotalMs;
+            total += last.SimulationMs + last.GatherMs;
         }
         return (total / Repetitions, last);
     }
@@ -140,12 +140,14 @@ public static class DistributedBenchmark
     {
         MorphologyPath = "", SizeX = n, SizeY = n, SizeZ = n, Neighbourhood = Neighbourhood.Moore,
         Boundary = Boundary.Periodic, Nucleons = 100, Seed = Seed,
+        Messaging = MpiMessaging.Basic, ParallelOutput = MpiOutput.Gather,
     };
 
     private static SimulationConfig McConfig(int n, int steps = 20) => new()
     {
         Algorithm = SimulationAlgorithm.MC, MorphologyPath = "", SizeX = n, SizeY = n, SizeZ = n,
         Neighbourhood = Neighbourhood.Moore, Boundary = Boundary.Periodic, States = 50, McSteps = steps, Seed = Seed,
+        Messaging = MpiMessaging.Basic, ParallelOutput = MpiOutput.Gather,
     };
 
     // Pierwsze wywołania kompilują kod (JIT) – w każdym procesie osobno, więc rozgrzewamy też całą grupę.

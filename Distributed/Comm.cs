@@ -20,11 +20,12 @@ namespace CellularAutomata;
 // na to, aż druga strona zawoła Recv (bez zakleszczeń, gdy dwa procesy wysyłają do siebie naraz duże warstwy).
 // Recv(src, tag) bierze następną wiadomość od src; wiadomości od jednego nadawcy przychodzą w kolejności wysłania.
 //
-// Operacje zbiorowe (Bcast, Gather, Allgather, Barrier) idą liniowo przez proces 0 – przy kilku procesach wystarcza.
+// Operacje zbiorowe (Bcast, Gather, Allgather, Barrier) idą liniowo przez proces 0 – przy kilku procesach wystarcza;
+// AllgatherDirect (Lab 11) – bez pośrednika.
 public sealed class Comm : IDisposable
 {
     // Tagi operacji zbiorowych (ujemne – tagi algorytmów są dodatnie).
-    private const int TagBcast = -1, TagGather = -2, TagAllgather = -3;
+    private const int TagBcast = -1, TagGather = -2, TagAllgather = -3, TagAllgatherDirect = -4;
     private const int HeaderBytes = 8;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(30);
 
@@ -52,12 +53,15 @@ public sealed class Comm : IDisposable
     public int Size { get; }
 
     // Statystyki do analizy: czas spędzony w Send/Recv (w tym czekanie na innych) i wysłane bajty.
+    // SendMs – sama wysyłka (kopiowanie do gniazda); reszta CommMs to czekanie w Recv na wiadomość od innego procesu.
     public double CommMs { get; private set; }
+    public double SendMs { get; private set; }
     public long BytesSent { get; private set; }
 
     public void ResetStats()
     {
         CommMs = 0;
+        SendMs = 0;
         BytesSent = 0;
     }
 
@@ -224,8 +228,42 @@ public sealed class Comm : IDisposable
     }
 
     // ---------------- Wysyłanie i odbiór ----------------
+    //
+    // Lab 11: wiadomości z typem. Send<T>/Recv<T> przyjmują tablicę dowolnych struktur bez referencji (unmanaged) –
+    // odpowiednik typów pochodnych MPI (MPI_Type_create_struct). W MPI trzeba opisać układ pól (przesunięcia, typy),
+    // bo procesy mogą działać na różnych maszynach; tu po obu stronach jest ten sam program na tym samym procesorze,
+    // więc układ struktury w pamięci jest identyczny i wysyłamy jej bajty wprost (MemoryMarshal.AsBytes), bez kopiowania
+    // pole po polu. Przykłady: Nucleus, CellChange, McSlabStep, ProcessStats.
 
-    public void Send(int dest, int tag, ReadOnlySpan<byte> data)
+    public void Send<T>(int dest, int tag, ReadOnlySpan<T> data) where T : unmanaged =>
+        SendRaw(dest, tag, MemoryMarshal.AsBytes(data));
+
+    // Odbiór do bufora o znanym rozmiarze (np. warstwa siatki).
+    public void Recv<T>(int src, int tag, Span<T> destination) where T : unmanaged
+    {
+        var bytes = MemoryMarshal.AsBytes(destination);
+        var message = Take(src, tag);
+        if (message.Length != bytes.Length)
+            throw new IOException($"Proces {Rank}: od procesu {src} przyszło {message.Length} B, oczekiwano {bytes.Length} B.");
+        message.Buffer.AsSpan(0, message.Length).CopyTo(bytes);
+        ArrayPool<byte>.Shared.Return(message.Buffer);
+    }
+
+    // Odbiór wiadomości o nieznanej z góry długości (np. lista zarodków albo zmienionych komórek).
+    public T[] RecvArray<T>(int src, int tag) where T : unmanaged =>
+        MemoryMarshal.Cast<byte, T>(RecvBytes(src, tag)).ToArray();
+
+    // Odbiór następnej wiadomości od src z jednym z dwóch tagów (≈ MPI_Probe + odczyt tagu): warstwa może przyjść
+    // w całości albo spakowana – nadawca wybiera, co krótsze.
+    public (int Tag, byte[] Data) RecvEither(int src, int tagA, int tagB)
+    {
+        var message = Take(src, tagA, tagB);
+        var data = message.Buffer.AsSpan(0, message.Length).ToArray();
+        ArrayPool<byte>.Shared.Return(message.Buffer);
+        return (message.Tag, data);
+    }
+
+    private void SendRaw(int dest, int tag, ReadOnlySpan<byte> data)
     {
         long start = Stopwatch.GetTimestamp();
         if (dest == Rank)
@@ -255,27 +293,12 @@ public sealed class Comm : IDisposable
             }
             BytesSent += data.Length;
         }
-        CommMs += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        CommMs += ms;
+        SendMs += ms;
     }
 
-    public void Send(int dest, int tag, ReadOnlySpan<int> data) => Send(dest, tag, MemoryMarshal.AsBytes(data));
-    public void Send(int dest, int tag, ReadOnlySpan<double> data) => Send(dest, tag, MemoryMarshal.AsBytes(data));
-
-    // Odbiór do bufora o znanym rozmiarze (np. warstwa siatki).
-    public void Recv(int src, int tag, Span<byte> destination)
-    {
-        var message = Take(src, tag);
-        if (message.Length != destination.Length)
-            throw new IOException($"Proces {Rank}: od procesu {src} przyszło {message.Length} B, oczekiwano {destination.Length} B.");
-        message.Buffer.AsSpan(0, message.Length).CopyTo(destination);
-        ArrayPool<byte>.Shared.Return(message.Buffer);
-    }
-
-    public void Recv(int src, int tag, Span<int> destination) => Recv(src, tag, MemoryMarshal.AsBytes(destination));
-    public void Recv(int src, int tag, Span<double> destination) => Recv(src, tag, MemoryMarshal.AsBytes(destination));
-
-    // Odbiór wiadomości o nieznanej z góry długości.
-    public byte[] RecvBytes(int src, int tag)
+    private byte[] RecvBytes(int src, int tag)
     {
         var message = Take(src, tag);
         var data = message.Buffer.AsSpan(0, message.Length).ToArray();
@@ -283,9 +306,7 @@ public sealed class Comm : IDisposable
         return data;
     }
 
-    public int[] RecvInts(int src, int tag) => MemoryMarshal.Cast<byte, int>(RecvBytes(src, tag)).ToArray();
-
-    private Message Take(int src, int tag)
+    private Message Take(int src, int tag, int otherTag = int.MinValue)
     {
         long start = Stopwatch.GetTimestamp();
         var inbox = src == Rank ? _self : _peers[src]!.Inbox;
@@ -298,56 +319,72 @@ public sealed class Comm : IDisposable
         {
             throw new IOException($"Proces {Rank}: proces {src} zakończył połączenie (przerwał pracę – jego komunikat jest wyżej).");
         }
-        if (message.Tag != tag)
+        if (message.Tag != tag && message.Tag != otherTag)
             throw new IOException($"Proces {Rank}: od procesu {src} przyszła wiadomość z tagiem {message.Tag}, oczekiwano {tag} – błąd protokołu.");
         CommMs += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         return message;
     }
 
-    // ---------------- Operacje zbiorowe (liniowo przez proces 0) ----------------
+    // ---------------- Operacje zbiorowe ----------------
 
     // Rozesłanie z procesu 0 do wszystkich (≈ MPI_Bcast). Pozostałe procesy dostają nową tablicę.
     public void Bcast(ref byte[] data)
     {
         if (Rank == 0)
             for (int r = 1; r < Size; r++)
-                Send(r, TagBcast, data);
+                SendRaw(r, TagBcast, data);
         else
             data = RecvBytes(0, TagBcast);
     }
 
-    // Zebranie po k liczb od każdego procesu w procesie 0 (≈ MPI_Gather). Wynik: [proces 0, proces 1, …]; inni – null.
-    public double[]? Gather(ReadOnlySpan<double> values)
+    // Zebranie po k elementów od każdego procesu w procesie 0 (≈ MPI_Gather). Wynik: [proces 0, proces 1, …]; inni – null.
+    public T[]? Gather<T>(ReadOnlySpan<T> values) where T : unmanaged
     {
         if (Rank != 0)
         {
             Send(0, TagGather, values);
             return null;
         }
-        var all = new double[Size * values.Length];
+        var all = new T[Size * values.Length];
         values.CopyTo(all);
         for (int r = 1; r < Size; r++)
             Recv(r, TagGather, all.AsSpan(r * values.Length, values.Length));
         return all;
     }
 
-    // Każdy proces daje k liczb, każdy dostaje wszystkie (≈ MPI_Allgather): zebranie w 0 i rozesłanie.
-    public int[] Allgather(ReadOnlySpan<int> values)
+    // Każdy proces daje k elementów, każdy dostaje wszystkie (≈ MPI_Allgather) – Lab 10: zebranie w procesie 0
+    // i rozesłanie, czyli dwa „przejścia” przez sieć i proces 0 jako wąskie gardło.
+    public T[] Allgather<T>(ReadOnlySpan<T> values) where T : unmanaged
     {
-        var all = new int[Size * values.Length];
+        var all = new T[Size * values.Length];
         if (Rank == 0)
         {
             values.CopyTo(all);
             for (int r = 1; r < Size; r++)
                 Recv(r, TagAllgather, all.AsSpan(r * values.Length, values.Length));
             for (int r = 1; r < Size; r++)
-                Send(r, TagAllgather, all);
+                Send<T>(r, TagAllgather, all);
         }
         else
         {
             Send(0, TagAllgather, values);
             Recv(0, TagAllgather, all.AsSpan());
         }
+        return all;
+    }
+
+    // To samo bez pośrednika (Lab 11): każdy wysyła swoje elementy wprost do każdego. Więcej wiadomości (P·(P-1)),
+    // ale jedno przejście przez sieć i nikt nie czeka na proces 0.
+    public T[] AllgatherDirect<T>(ReadOnlySpan<T> values) where T : unmanaged
+    {
+        var all = new T[Size * values.Length];
+        for (int r = 0; r < Size; r++)
+            if (r != Rank)
+                Send(r, TagAllgatherDirect, values);
+        values.CopyTo(all.AsSpan(Rank * values.Length));
+        for (int r = 0; r < Size; r++)
+            if (r != Rank)
+                Recv(r, TagAllgatherDirect, all.AsSpan(r * values.Length, values.Length));
         return all;
     }
 

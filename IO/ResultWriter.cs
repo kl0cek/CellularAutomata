@@ -56,7 +56,7 @@ public static class ResultWriter
         t = Stopwatch.GetTimestamp();
         using (stream)
         {
-            int used = Encoding.UTF8.GetBytes($"{sizeX} {sizeY} {sizeZ} xSize ySize zSize{Environment.NewLine}", buffer);
+            int used = Encoding.UTF8.GetBytes(MorphologyHeader(sizeX, sizeY, sizeZ), buffer);
             const int maxLine = 4 * 11 + 4; // cztery liczby int i separatory
 
             for (int z = 0; z < sizeZ; z++)
@@ -79,6 +79,10 @@ public static class ResultWriter
 
         return new FileWriteTime(createMs, writeMs, new FileInfo(path).Length);
     }
+
+    // Pierwsza linia pliku mikrostruktury (wspólna z równoległym zapisem – ParallelFileWriter).
+    internal static string MorphologyHeader(int sizeX, int sizeY, int sizeZ) =>
+        $"{sizeX} {sizeY} {sizeZ} xSize ySize zSize{Environment.NewLine}";
 
     // Zapisuje liczbę i znak po niej; zwraca liczbę zapisanych bajtów.
     private static int WriteInt(byte[] buffer, int at, int value, byte separator)

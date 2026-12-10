@@ -15,12 +15,14 @@ namespace CellularAutomata;
 // Generatory, tasowanie i reguła są te same co w ParallelMonteCarloGrainGrowth (Random na pas z SlabSeed), więc wynik
 // przy P procesach jest identyczny co do bitu z wersją wielowątkową z 2P pasami – to sprawdzamy w bench-mpi.
 // Stan początkowy losuje proces 0 (tak samo jak wersja sekwencyjna) i rozsyła procesom ich pasy.
+// Wynik zostaje w pasach – zebranie albo równoległy zapis robi DistributedSession.
+// Lab 11 (MpiMessaging.Packed): warstwy wysyłane spakowane (tylko zmienione komórki – HaloGrid); w MC zmienia się
+// zwykle kilka–kilkanaście procent komórek warstwy na krok, więc zysk jest mniejszy niż w CA.
 public static class DistributedMonteCarloGrainGrowth
 {
-    // Zwraca całą siatkę w procesie 0 (w pozostałych null).
-    public static int[]? Generate(Comm comm, int sizeX, int sizeY, int sizeZ, int states, int mcSteps,
-                                  Neighbourhood neighbourhood, Boundary boundary, double j, McProposal proposal,
-                                  int seed, SimulationLog? log = null)
+    public static SlabResult Generate(Comm comm, int sizeX, int sizeY, int sizeZ, int states, int mcSteps,
+                                      Neighbourhood neighbourhood, Boundary boundary, double j, McProposal proposal,
+                                      int seed, MpiMessaging messaging, SimulationLog? log = null)
     {
         MonteCarloGrainGrowth.Validate(sizeX, sizeY, sizeZ, states, mcSteps, j);
         var partition = Partition(sizeX, sizeY, sizeZ, comm.Size);
@@ -28,10 +30,10 @@ public static class DistributedMonteCarloGrainGrowth
         int rank = comm.Rank;
         int RankStart(int r) => partition.Start(2 * r);
 
-        // Alokacja: własne dwa pasy + 2 warstwy nadmiarowe (proces 0 dodatkowo całą siatkę – do rozesłania i zebrania).
+        // Alokacja: własne dwa pasy + 2 warstwy nadmiarowe (proces 0 dodatkowo całą siatkę – do rozesłania).
         long t = Stopwatch.GetTimestamp();
         var grid = new HaloGrid(comm, sizeX, sizeY, sizeZ, neighbourhood, boundary, partition.FirstLayer(2 * rank),
-                                partition.LayerCount(2 * rank) + partition.LayerCount(2 * rank + 1));
+                                partition.LayerCount(2 * rank) + partition.LayerCount(2 * rank + 1), messaging);
         var order = new int[grid.Cells.Length]; // pas tasuje tylko swój fragment, jak w Lab 9
         int[]? full = rank == 0 ? new int[cellCount] : null;
         if (log != null)
@@ -46,6 +48,7 @@ public static class DistributedMonteCarloGrainGrowth
                 full[i] = rng.Next(1, states + 1);
         }
         grid.ScatterFromRoot(full, RankStart);
+        full = null; // stan początkowy jest już w pasach – proces 0 nie trzyma całej siatki
         grid.Exchange();
         for (int i = grid.OwnedStart; i < grid.OwnedEnd; i++)
             order[i] = i;
@@ -62,7 +65,7 @@ public static class DistributedMonteCarloGrainGrowth
         double energy = TotalEnergy(comm, grid, buffer, j);
         log?.McSteps.Add(new McStepTime(0, 0, energy, 0));
 
-        var stats = new double[4];
+        var stats = new McSlabStep[2];
         for (int step = 1; step <= mcSteps; step++)
         {
             long stepStart = Stopwatch.GetTimestamp();
@@ -80,24 +83,22 @@ public static class DistributedMonteCarloGrainGrowth
             grid.ReceiveLowerGhost();
 
             // Energia i liczba zmian: proces 0 sumuje po pasach w kolejności 0, 1, 2… – jak Lab 9 (ta sama energia).
-            stats[0] = acceptedEven;
-            stats[1] = deltaEven;
-            stats[2] = acceptedOdd;
-            stats[3] = deltaOdd;
-            var all = comm.Gather(stats);
+            stats[0] = new McSlabStep(acceptedEven, deltaEven);
+            stats[1] = new McSlabStep(acceptedOdd, deltaOdd);
+            var all = comm.Gather<McSlabStep>(stats);
             if (all != null)
             {
                 int accepted = 0;
-                for (int s = 0; s < 2 * comm.Size; s++)
+                foreach (var slab in all) // pasy 0, 1, 2… – proces r ma 2r i 2r + 1
                 {
-                    accepted += (int)all[2 * s];
-                    energy += all[2 * s + 1];
+                    accepted += slab.Accepted;
+                    energy += slab.DeltaE;
                 }
                 log?.McSteps.Add(new McStepTime(step, accepted, energy, Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds));
             }
         }
 
-        return grid.GatherToRoot(cellCount, RankStart);
+        return new SlabResult(grid, RankStart, mcSteps);
     }
 
     // Podział na 2P pasów (parzysty i nieparzysty na proces) – z tymi samymi warunkami co w Lab 9.
@@ -119,12 +120,9 @@ public static class DistributedMonteCarloGrainGrowth
             int count = FastMonteCarloGrainGrowth.Gather(grid.Cells, grid.Index, i, buffer);
             different += count - FastMonteCarloGrainGrowth.CountSame(buffer, grid.Cells[i]);
         }
-        var all = comm.Gather([different]);
+        var all = comm.Gather<long>([different]);
         if (all == null)
             return 0; // energię zna tylko proces 0
-        long sum = 0;
-        foreach (double d in all)
-            sum += (long)d;
-        return j * sum / 2; // ten sam wzór co w wersji sekwencyjnej i Lab 9
+        return j * all.Sum() / 2; // ten sam wzór co w wersji sekwencyjnej i Lab 9
     }
 }

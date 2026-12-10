@@ -9,6 +9,21 @@ public enum SimulationAlgorithm
     MC, // naiwny rozrost ziaren Monte Carlo (Lab 3)
 }
 
+// Lab 11 (wersja rozproszona): wymiana warstw brzegowych między procesami.
+public enum MpiMessaging
+{
+    Basic,  // Lab 10: zawsze cała warstwa, Allgather przez proces 0
+    Packed, // Lab 11: tylko zmienione komórki (CellChange), Allgather bez pośrednika, odbiór warstw w trakcie liczenia
+}
+
+// Lab 11 (wersja rozproszona): zapis mikrostruktury.
+public enum MpiOutput
+{
+    Gather,         // Lab 10: proces 0 zbiera całą siatkę i sam zapisuje plik
+    SharedFile,     // jeden plik, każdy proces pisze swój fragment we własne miejsce (≈ MPI_File_write_at)
+    FilePerProcess, // każdy proces swój plik: Micro.p00.txt, Micro.p01.txt… (sklejone = Micro.txt)
+}
+
 public sealed class SimulationConfig
 {
     public SimulationAlgorithm Algorithm { get; init; } = SimulationAlgorithm.CA;
@@ -43,6 +58,10 @@ public sealed class SimulationConfig
     [JsonIgnore] public int Slabs => !IsParallel ? 1
         : SplitInZdim > 1 ? SplitInZdim
         : Algorithm == SimulationAlgorithm.CA ? Threads : 2 * Threads;
+
+    // Lab 10–11 (tylko „mpi”): wymiana warstw i zapis wyniku. Domyślnie wersje z Lab 11.
+    public MpiMessaging Messaging { get; init; } = MpiMessaging.Packed;
+    public MpiOutput ParallelOutput { get; init; } = MpiOutput.SharedFile;
 
     // CA: liczba zarodków.
     public int Nucleons { get; init; }

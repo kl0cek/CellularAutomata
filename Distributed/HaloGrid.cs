@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace CellularAutomata;
 
 // Lab 10: pas siatki należący do jednego procesu + komórki nadmiarowe (warstwy „duchy”, ang. ghost/halo).
@@ -11,18 +13,28 @@ namespace CellularAutomata;
 // Procesy tworzą pierścień: przy brzegach periodycznych proces 0 i P-1 też są sąsiadami. Przy pochłaniających
 // za brzegiem siatki nic nie ma – tej wymiany nie robimy, a NeighbourIndex pomija te komórki.
 // Indeks lokalny = indeks globalny - GlobalOffset; własne komórki to ciągły zakres [OwnedStart, OwnedEnd).
+//
+// Lab 11 – pakowanie (MpiMessaging.Packed): zamiast całej warstwy wysyłamy tylko komórki zmienione od poprzedniej
+// wysyłki, jako tablicę CellChange (pozycja, wartość). Nadawca pamięta, co ostatnio wysłał (_sentFirst, _sentLast),
+// więc zmiany wykrywa porównaniem. W CA w warstwie zmienia się zwykle kilka–kilkaset komórek z 40 000 (200²), więc
+// wiadomość jest setki razy krótsza. Gdy zmian jest dużo (stan początkowy, pierwsze kroki MC), CellChange (8 B) byłby
+// dłuższy niż cała warstwa (4 B na komórkę) – wtedy wysyłamy całą warstwę; odbiorca rozpoznaje to po tagu.
 public sealed class HaloGrid
 {
     // Tagi wiadomości: „w dół” – moja pierwsza warstwa do procesu poniżej, „w górę” – ostatnia do procesu powyżej.
-    private const int TagDown = 1, TagUp = 2, TagScatter = 3, TagGather = 4;
+    // Packed – ta sama warstwa spakowana (tylko zmiany).
+    private const int TagDown = 1, TagUp = 2, TagScatter = 3, TagGather = 4, Packed = 100;
 
     private readonly Comm _comm;
     private readonly int _below, _above;            // numery sąsiednich procesów w pierścieniu
     private readonly bool _hasBelow, _hasAbove;     // czy po tej stronie w ogóle jest siatka (pochłaniające: nie)
     private readonly int[] _incoming;               // bufor na warstwę, gdy trzeba wykryć zmienione komórki
+    private readonly bool _packed;
+    private readonly int[] _sentFirst = [], _sentLast = []; // Packed: co ostatnio wysłaliśmy (pierwsza/ostatnia warstwa)
+    private readonly List<CellChange> _changes = new();
 
     public HaloGrid(Comm comm, int sizeX, int sizeY, int sizeZ, Neighbourhood neighbourhood, Boundary boundary,
-                    int firstLayer, int layers)
+                    int firstLayer, int layers, MpiMessaging messaging = MpiMessaging.Basic)
     {
         bool is3D = sizeZ > 1;
         int globalLayers = is3D ? sizeZ : sizeY;
@@ -38,6 +50,13 @@ public sealed class HaloGrid
         _hasBelow = boundary == Boundary.Periodic || firstLayer > 0;
         _hasAbove = boundary == Boundary.Periodic || firstLayer + layers < globalLayers;
         _incoming = new int[LayerSize];
+        _packed = messaging == MpiMessaging.Packed;
+        if (_packed)
+        {
+            // Odbiorca zaczyna z zerami w warstwie nadmiarowej – nadawca też „wysłał” na początek zera.
+            _sentFirst = new int[LayerSize];
+            _sentLast = new int[LayerSize];
+        }
     }
 
     public int LayerSize { get; }
@@ -66,13 +85,32 @@ public sealed class HaloGrid
     public void SendFirstLayer()
     {
         if (_hasBelow)
-            _comm.Send(_below, TagDown, Cells.AsSpan(OwnedStart, LayerSize));
+            SendLayer(_below, TagDown, Cells.AsSpan(OwnedStart, LayerSize), _sentFirst);
     }
 
     public void SendLastLayer()
     {
         if (_hasAbove)
-            _comm.Send(_above, TagUp, Cells.AsSpan(OwnedEnd - LayerSize, LayerSize));
+            SendLayer(_above, TagUp, Cells.AsSpan(OwnedEnd - LayerSize, LayerSize), _sentLast);
+    }
+
+    private void SendLayer(int dest, int tag, ReadOnlySpan<int> layer, int[] sent)
+    {
+        if (!_packed)
+        {
+            _comm.Send(dest, tag, layer);
+            return;
+        }
+        _changes.Clear();
+        for (int k = 0; k < layer.Length; k++)
+            if (layer[k] != sent[k])
+                _changes.Add(new CellChange(k, layer[k]));
+        layer.CopyTo(sent);
+
+        if (2 * _changes.Count < layer.Length)
+            _comm.Send<CellChange>(dest, tag + Packed, CollectionsMarshal.AsSpan(_changes));
+        else
+            _comm.Send(dest, tag, layer); // zmian dużo – cała warstwa jest krótsza
     }
 
     public void ReceiveUpperGhost(List<int>? changed = null)
@@ -119,12 +157,39 @@ public sealed class HaloGrid
     private void Receive(int source, int tag, int at, List<int>? changed)
     {
         var ghost = Cells.AsSpan(at, LayerSize);
+        if (_packed)
+        {
+            var (received, data) = _comm.RecvEither(source, tag, tag + Packed);
+            if (received == tag + Packed)
+            {
+                foreach (var c in MemoryMarshal.Cast<byte, CellChange>(data))
+                {
+                    ghost[c.Offset] = c.Value;
+                    changed?.Add(at + c.Offset);
+                }
+                return;
+            }
+            MemoryMarshal.Cast<byte, int>(data).CopyTo(_incoming);
+            ApplyLayer(ghost, at, changed);
+            return;
+        }
         if (changed == null)
         {
             _comm.Recv(source, tag, ghost);
             return;
         }
-        _comm.Recv(source, tag, _incoming);
+        _comm.Recv<int>(source, tag, _incoming);
+        ApplyLayer(ghost, at, changed);
+    }
+
+    // Cała warstwa w _incoming → do warstwy nadmiarowej; changed != null – z listą zmienionych komórek.
+    private void ApplyLayer(Span<int> ghost, int at, List<int>? changed)
+    {
+        if (changed == null)
+        {
+            _incoming.CopyTo(ghost);
+            return;
+        }
         for (int k = 0; k < LayerSize; k++)
             if (ghost[k] != _incoming[k])
             {
