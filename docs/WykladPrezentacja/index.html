@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Automat komórkowy na wielu wątkach</title>
+<style>
+:root {
+  --paper: #f2efe6;
+  --desk: #d9ddd3;
+  --ink: #1f3a5f;
+  --text: #1c2229;
+  --muted: #5d6670;
+  --line: #b9bfb3;
+  --go: #2f7d4f;
+  --bad: #b3372b;
+  --font: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --num: ui-rounded, "SF Pro Rounded", "Avenir Next", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--desk);
+  color: var(--text);
+  font: 15px/1.45 var(--font);
+}
+main {
+  min-height: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 28px;
+  padding: 28px;
+  align-items: start;
+}
+.stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+canvas {
+  width: min(100%, calc(100vh - 56px));
+  aspect-ratio: 1;
+  image-rendering: pixelated;
+  background: var(--paper);
+  border-radius: 50%;
+  box-shadow: 0 0 0 10px var(--paper), 0 0 0 11px var(--line), 0 18px 40px -18px rgba(31, 58, 95, .45);
+  cursor: crosshair;
+  touch-action: none;
+}
+#warn {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+#warn[hidden] { display: none; }
+#warn div {
+  max-width: 420px;
+  background: var(--paper);
+  border: 1px solid var(--bad);
+  border-radius: 10px;
+  padding: 18px 20px;
+}
+#warn code {
+  background: var(--desk);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  position: sticky;
+  top: 28px;
+  max-height: calc(100vh - 56px);
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.bench {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  color: var(--ink);
+}
+#bench { flex: none; background: var(--ink); color: var(--paper); }
+#copy { flex: none; }
+.results {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.results th {
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.results td {
+  text-align: right;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.results th:first-child, .results td:first-child { text-align: left; }
+.details { display: flex; flex-direction: column; gap: 14px; }
+.details h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.bar {
+  display: flex;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--line);
+  min-width: 60px;
+}
+.bar .busy { background: var(--ink); }
+.bar .idle { background: #d9a441; }
+#benchText {
+  width: 100%;
+  min-height: 120px;
+  font: 12px/1.4 ui-monospace, monospace;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--text);
+  resize: vertical;
+}
+h1 {
+  margin: 0;
+  font-size: 26px;
+  line-height: 1.1;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+.lead {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+.stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 16px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  margin: 0;
+}
+.stats div { display: flex; flex-direction: column; }
+.stats dt { font-size: 12px; color: var(--muted); }
+.stats dd {
+  margin: 0;
+  font: 600 20px/1.2 var(--num);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.row { display: flex; gap: 8px; }
+button {
+  flex: 1;
+  font: 600 14px var(--font);
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ink);
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+button:hover:not(:disabled) { background: rgba(31, 58, 95, .08); }
+button:disabled { opacity: .45; cursor: default; }
+#play { background: var(--ink); color: var(--paper); }
+#play.on { background: var(--go); border-color: var(--go); }
+label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--muted);
+}
+label span.head { display: flex; justify-content: space-between; }
+label output { color: var(--text); font-variant-numeric: tabular-nums; }
+input[type=text], select {
+  font: 15px var(--font);
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--text);
+  width: 100%;
+}
+input[type=text] { font-family: var(--num); font-weight: 600; letter-spacing: .02em; }
+input.invalid { border-color: var(--bad); outline-color: var(--bad); }
+input[type=range] { width: 100%; accent-color: var(--ink); }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.hint { margin: 0; font-size: 13px; color: var(--muted); }
+kbd {
+  font: 600 12px var(--num);
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 0 5px;
+  background: var(--paper);
+  color: var(--text);
+}
+@media (max-width: 820px) {
+  main { grid-template-columns: 1fr; padding: 18px; }
+  canvas { width: min(100%, 70vh); }
+  .panel { position: static; }
+}
+</style>
+</head>
+<body>
+<main>
+  <section class="stage">
+    <canvas id="c" width="512" height="512"></canvas>
+    <div id="warn" hidden>
+      <div>
+        <strong>Brak dostępu do SharedArrayBuffer.</strong>
+        <p>Strona musi działać w trybie cross-origin isolated. Uruchom <code>node server.js</code> w folderze projektu i otwórz <code>http://localhost:8080</code>.</p>
+      </div>
+    </div>
+  </section>
+  <aside class="panel">
+    <div>
+      <h1>Automat komórkowy</h1>
+      <p class="lead">Siatka w pamięci współdzielonej, każdy wątek liczy swój pas wierszy.</p>
+    </div>
+    <dl class="stats">
+      <div><dt>Pokolenie</dt><dd id="gen">0</dd></div>
+      <div><dt>Pokoleń na sekundę</dt><dd id="rate">0</dd></div>
+      <div><dt>Czas partii [ms]</dt><dd id="ms">0.00</dd></div>
+      <div><dt>Żywe komórki</dt><dd id="alive">0</dd></div>
+      <div><dt>Aktywne wątki</dt><dd id="nthreads">0</dd></div>
+      <div><dt>Rdzenie wg przeglądarki</dt><dd id="cores">0</dd></div>
+    </dl>
+    <div class="row">
+      <button id="play">Uruchom</button>
+      <button id="step">Krok</button>
+    </div>
+    <div class="row">
+      <button id="random">Losuj</button>
+      <button id="clear">Wyczyść</button>
+    </div>
+    <div class="two">
+      <label>Reguła<input id="rule" type="text" value="B3/S23" spellcheck="false" autocomplete="off"></label>
+      <label>Gotowe<select id="preset"><option value="">Własna</option></select></label>
+    </div>
+    <div class="two">
+      <label>Rozmiar<select id="size"></select></label>
+      <label>Wątki<select id="threads"></select></label>
+    </div>
+    <label>Podział pracy<select id="split"><option value="static">Statyczny: równe pasy</option><option value="dynamic">Dynamiczny: pasy po 8 wierszy z licznika</option></select></label>
+    <label><span class="head">Pokoleń na klatkę<output id="spfv"></output></span><input id="spf" type="range" min="1" max="32" value="1"></label>
+    <label><span class="head">Gęstość losowania<output id="densityv"></output></span><input id="density" type="range" min="5" max="95" value="30"></label>
+    <label><span class="head">Pędzel<output id="brushv"></output></span><input id="brush" type="range" min="0" max="12" value="1"></label>
+    <p class="hint">Lewy przycisk rysuje, prawy lub <kbd>Shift</kbd> zmazuje. <kbd>Spacja</kbd> start/stop, <kbd>N</kbd> krok, <kbd>R</kbd> losuj, <kbd>C</kbd> czyść.</p>
+    <section class="bench">
+      <h2>Pomiar wydajności</h2>
+      <p class="hint">Siatka 2048 × 2048, reguła B3/S23, ten sam układ startowy w każdej przeglądarce. Dla każdego ustawienia 3 partie po 32 pokolenia na rozgrzewkę, potem mediana z 10. Podłącz zasilacz i nie przełączaj karty w trakcie.</p>
+      <label>Przeglądarka<input id="benchName" type="text" spellcheck="false" autocomplete="off"></label>
+      <label>Zakres<select id="benchPlan"><option value="quick">Szybki: 1, 2, 4, 8 wątków, podział statyczny</option><option value="full">Śledztwo: 1–8 wątków, oba podziały</option></select></label>
+      <button id="bench">Zmierz wydajność</button>
+      <p id="benchStatus" class="hint" aria-live="polite"></p>
+      <table class="results" id="benchTable" hidden>
+        <thead id="benchHead"></thead>
+        <tbody id="benchBody"></tbody>
+      </table>
+      <div id="threadDetails" class="details"></div>
+      <button id="copy" hidden>Kopiuj wyniki</button>
+      <textarea id="benchText" readonly hidden aria-label="Wyniki pomiaru"></textarea>
+    </section>
+  </aside>
+</main>
+<script src="main.js"></script>
+</body>
+</html>
