@@ -100,7 +100,8 @@ public sealed class DistributedSession : IDisposable
         var cells = result.Grid.GatherToRoot(c.SizeX * c.SizeY * c.SizeZ, result.RankStart);
         double gatherMs = Stopwatch.GetElapsedTime(gather).TotalMilliseconds;
 
-        var stats = comm.Gather<ProcessStats>([mine]);
+        // Szczyt pamięci dopiero teraz – proces 0 ma już całą siatkę.
+        var stats = comm.Gather<ProcessStats>([mine with { PeakMb = ProcessMemory.PeakMb() }]);
         return cells == null ? null : new DistributedRun(cells, result.Steps, stats!, simulationMs, gatherMs, file);
     }
 

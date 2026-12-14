@@ -136,15 +136,20 @@ public sealed class Comm : IDisposable
 
     // Ten sam program z argumentami mpi-worker <rank> <size> <port>. Przez „dotnet CellularAutomata.dll”
     // albo przez plik wykonywalny z bin/ (dotnet run) – zależnie od tego, jak uruchomiono proces 0.
-    private static Process StartWorker(int rank, int size, int port)
+    private static Process StartWorker(int rank, int size, int port) =>
+        Process.Start(SelfStartInfo("mpi-worker", rank.ToString(), size.ToString(), port.ToString()))
+        ?? throw new IOException($"Nie udało się uruchomić procesu {rank}.");
+
+    // Uruchomienie tego samego programu z innymi argumentami (też dla pomiarów pamięci w Lab 12 – mem-probe).
+    internal static ProcessStartInfo SelfStartInfo(params string[] args)
     {
         string host = Environment.ProcessPath ?? throw new IOException("Nie znam ścieżki programu.");
         var info = new ProcessStartInfo(host) { UseShellExecute = false };
         if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             info.ArgumentList.Add(Assembly.GetEntryAssembly()!.Location);
-        foreach (var a in new[] { "mpi-worker", rank.ToString(), size.ToString(), port.ToString() })
+        foreach (string a in args)
             info.ArgumentList.Add(a);
-        return Process.Start(info) ?? throw new IOException($"Nie udało się uruchomić procesu {rank}.");
+        return info;
     }
 
     private static Socket Listen(out int port)

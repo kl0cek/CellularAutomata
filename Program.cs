@@ -11,6 +11,7 @@ using CellularAutomata;
 //   dotnet run -c Release -- mpi 4 config.json → wersja rozproszona (Lab 10): 4 procesy połączone soketami
 //   dotnet run -c Release -- bench-mpi     → przyspieszenie dla 1–8 procesów i porównanie z Lab 9 (Lab 10)
 //   dotnet run -c Release -- bench-mpi-opt → komunikaty spakowane i równoległy zapis vs Lab 10 (Lab 11)
+//   dotnet run -c Release -- bench-perf    → przyspieszenie, efektywność, pamięć główna i podręczna (Lab 12)
 //   dotnet run -c Release -- demo          → podgląd MC na małej siatce 2D
 //
 // Struktura:
@@ -19,7 +20,7 @@ using CellularAutomata;
 //   MonteCarlo/  – rozrost ziaren MC: wersja naiwna, zoptymalizowana, wielowątkowa (pasy), tryb demo
 //   IO/          – konfiguracja (config.json), log czasów, zapis wyników
 //   Distributed/ – wersja rozproszona: komunikacja na soketach (Comm), pas z warstwami nadmiarowymi, CA i MC
-//   Benchmarks/  – porównania wydajności (bench, bench-opt, bench-par, bench-mpi, bench-mpi-opt)
+//   Benchmarks/  – porównania wydajności (bench, bench-opt, bench-par, bench-mpi, bench-mpi-opt, bench-perf)
 //   Gui/         – osobny projekt: interfejs WWW (Lab 5–6)
 
 #if DEBUG
@@ -69,6 +70,17 @@ try
     if (argument == "bench-mpi-opt")
     {
         DistributedOptBenchmark.Run(args[1..]);
+        return 0;
+    }
+    if (argument == "bench-perf")
+    {
+        PerformanceBenchmark.Run(args[1..]);
+        return 0;
+    }
+    // Lab 12: pojedynczy pomiar pamięci w świeżym procesie – uruchamia go bench-perf, nie użytkownik.
+    if (argument == "mem-probe")
+    {
+        PerformanceBenchmark.MemProbe(args[1..]);
         return 0;
     }
     if (argument == "demo")
@@ -143,13 +155,16 @@ try
         }
     }
     Console.WriteLine($"\nSymulacja razem: {simulationMs:F2} ms ({steps} kroków)");
+    if (run == null)
+        Console.WriteLine($"Pamięć (szczyt, RSS): {ProcessMemory.PeakMb():F1} MB");
     if (run != null)
     {
-        Console.WriteLine($"\n{"Proces",6} {"Warstwy",8} {"Czas [ms]",10} {"Komunikacja [ms]",17} {"Udział",7} {"w tym wysyłanie",16} {"Wysłane [MB]",13} {"Pamięć [MB]",12}");
+        Console.WriteLine($"\n{"Proces",6} {"Warstwy",8} {"Czas [ms]",10} {"Komunikacja [ms]",17} {"Udział",7} {"w tym wysyłanie",16} {"Wysłane [MB]",13} {"Pamięć [MB]",12} {"Szczyt [MB]",12}");
         foreach (var p in run.Stats)
-            Console.WriteLine($"{p.Rank,6} {p.Layers,8} {p.TotalMs,10:F1} {p.CommMs,17:F1} {p.CommMs / p.TotalMs,7:P0} {p.SendMs,13:F1} ms {p.SentMb,13:F2} {p.MemoryMb,12:F1}");
+            Console.WriteLine($"{p.Rank,6} {p.Layers,8} {p.TotalMs,10:F1} {p.CommMs,17:F1} {p.CommMs / p.TotalMs,7:P0} {p.SendMs,13:F1} ms {p.SentMb,13:F2} {p.MemoryMb,12:F1} {p.PeakMb,12:F1}");
         Console.WriteLine("Komunikacja = czas w Send/Recv, razem z czekaniem na innych; wysyłanie = samo przekazanie danych do gniazda.");
-        Console.WriteLine("Pamięć = zestaw roboczy procesu po symulacji.");
+        Console.WriteLine("Pamięć = zestaw roboczy procesu po symulacji; szczyt = największe zużycie RAM od startu procesu.");
+        Console.WriteLine($"Pamięć wszystkich procesów razem (szczyt): {run.Stats.Sum(p => p.PeakMb):F1} MB");
         Console.WriteLine($"Zebranie siatki w procesie 0: {run.GatherMs:F1} ms" +
                           (run.File == null ? " (do zapisu pliku)" : " (tylko do liczenia ziaren – plik zapisały procesy)"));
     }

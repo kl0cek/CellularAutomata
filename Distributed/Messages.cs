@@ -19,7 +19,8 @@ public readonly record struct CellChange(int Offset, int Value);
 public readonly record struct McSlabStep(int Accepted, double DeltaE);
 
 // Statystyki jednego procesu po symulacji: ile warstw liczył, ile trwało (razem, w komunikacji, w samym wysyłaniu),
-// ile wysłał, ile pamięci zajmował (zestaw roboczy procesu po symulacji). Zbierane w procesie 0 jednym Gather<ProcessStats>.
+// ile wysłał, ile pamięci zajmował (zestaw roboczy procesu po symulacji) i szczytowe zużycie pamięci (Lab 12: maksymalny
+// RSS od startu procesu – po zebraniu siatki, więc w procesie 0 z całą siatką). Zbierane w procesie 0 jednym Gather<ProcessStats>.
 [StructLayout(LayoutKind.Sequential)]
 public readonly record struct ProcessStats(int Rank, int Layers, double TotalMs, double CommMs, double SendMs,
-                                           double SentMb, double MemoryMb);
+                                           double SentMb, double MemoryMb, double PeakMb = 0);
